@@ -1,0 +1,133 @@
+"""PyVista (VTK) engine: in-process, off-screen, flat colours under two suns with two-tier sketch lines."""
+import math
+import os
+from pathlib import Path
+
+from lib.studio.geometry.render3d.scene import Scene, View
+
+# Outdoors: world strength → ambient, sun strengths 2.3 / 0.55 over π → diffuse. Enclosed sets (rooms, car cabins):
+# walls and roof would shadow the key sun, which VTK cannot do headless (its shadow shader fails under EGL), so a
+# brighter ambient with the fill alone stands in for it.
+WORLD = 0.52
+LIGHTS = {  # (ambient, ((rotation x°, rotation z°, intensity), ...))
+    'outdoor': (WORLD, ((52, 32, 2.3 / math.pi), (125, -145, 0.55 / math.pi))),
+    'enclosed': (0.72, ((125, -145, 0.55 / math.pi),)),
+}
+CONTOUR = ((0.04, 0.04, 0.05), 1.75)   # silhouettes + open borders: colour, px
+FAR_M = 500.0
+CREASE = ((0.09, 0.09, 0.11), 0.95, 35.0)  # interior creases: colour, px, angle°
+
+
+def _sun_direction(rx: float, rz: float) -> tuple[float, float, float]:
+    """A sun's local −Z rotated by Euler XYZ (rx, 0, rz)."""
+    rx, rz = math.radians(rx), math.radians(rz)
+    return -math.sin(rx) * math.sin(rz), math.sin(rx) * math.cos(rz), -math.cos(rx)
+
+
+def _srgb(c: float) -> int:
+    c = min(1.0, max(0.0, c))
+    return round(255 * (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055))
+
+
+def light(pv, plotter, outdoor: bool) -> float:
+    """The set's suns; returns the ambient that goes with them."""
+    ambient, suns = LIGHTS['outdoor' if outdoor else 'enclosed']
+    for rx, rz, intensity in suns:
+        dx, dy, dz = _sun_direction(rx, rz)
+        plotter.add_light(pv.Light(position=(-dx, -dy, -dz), focal_point=(0, 0, 0), intensity=intensity,
+                                   light_type='scene light', positional=False))
+    return ambient
+
+
+def aim(plotter, view: View):
+    cam = plotter.camera
+    cam.position, cam.focal_point, cam.up = view.position, view.target, (0, 0, 1)
+    cam.Roll(-view.roll)  # VTK rolls the image counter-clockwise
+    cam.SetUseHorizontalViewAngle(True)
+    cam.view_angle = view.hfov
+    cam.clipping_range = (view.clip_start or 0.04, FAR_M)
+    return cam
+
+
+def headless() -> None:
+    if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        os.environ.setdefault('VTK_DEFAULT_OPENGL_WINDOW', 'vtkEGLRenderWindow')  # skip the X11 attempt
+
+
+class PyVistaEngine:
+    name = 'pyvista'
+
+    def available(self) -> bool:
+        try:
+            import pyvista  # noqa: F401
+        except ImportError:
+            return False
+        return True
+
+    def render(self, jobs: list[tuple[Scene, Path]]) -> None:
+        if not jobs:
+            return
+        headless()
+        import pyvista as pv
+
+        plotter = pv.Plotter(off_screen=True, lighting='none')
+        try:
+            plotter.set_background([_srgb(WORLD) / 255] * 3)  # a white world at strength WORLD
+            plotter.enable_depth_peeling()  # glass panes blend in depth order
+            for scene, out in jobs:
+                plotter.clear_actors()
+                plotter.remove_all_lights()
+                ambient = light(pv, plotter, scene.outdoor)
+                plotter.window_size = (scene.view.width_px, scene.view.height_px)
+                mesh = self._polydata([m for m in scene.meshes if m.opacity >= 1])
+                plotter.add_mesh(mesh, scalars='rgb', rgb=True, ambient=ambient, diffuse=1.0, specular=0.0,
+                                 smooth_shading=False)
+                if glass := [m for m in scene.meshes if m.opacity < 1]:  # over the lines
+                    plotter.add_mesh(self._polydata(glass), scalars='rgb', rgb=True, ambient=ambient, diffuse=1.0,
+                                     specular=0.0, smooth_shading=False, opacity=min(m.opacity for m in glass))
+                colour, width, angle = CREASE
+                self._lines(plotter, mesh.extract_feature_edges(angle, boundary_edges=False, manifold_edges=False,
+                                                                non_manifold_edges=False), colour, width)
+                cam = aim(plotter, scene.view)
+                colour, width = CONTOUR
+                self._lines(plotter, self._silhouette(mesh, cam, pv), colour, width)
+                self._lines(plotter, mesh.extract_feature_edges(boundary_edges=True, feature_edges=False,
+                                                                manifold_edges=False, non_manifold_edges=False), colour, width)
+                plotter.screenshot(str(out))
+                if not Path(out).exists() or not Path(out).stat().st_size:
+                    raise RuntimeError(f'pyvista produced no image for {out}')
+        finally:
+            plotter.close()
+
+    @staticmethod
+    def _lines(plotter, lines, colour, width) -> None:
+        if lines.n_points:
+            plotter.add_mesh(lines, color=colour, line_width=width)
+
+    @staticmethod
+    def _polydata(meshes: list):
+        import numpy as np
+        import pyvista as pv
+
+        points, cells, colours = [], [], []
+        for m in meshes:
+            base = len(points)
+            points.extend(m.verts)
+            rgb = [_srgb(c) for c in m.color]
+            for face in m.faces:
+                cells.extend((len(face), *(base + i for i in face)))
+                colours.append(rgb)
+        mesh = pv.PolyData(np.asarray(points, float), np.asarray(cells))
+        mesh.cell_data['rgb'] = np.asarray(colours, np.uint8)
+        return mesh
+
+    @staticmethod
+    def _silhouette(mesh, camera, pv):
+        import vtk
+
+        sil = vtk.vtkPolyDataSilhouette()
+        sil.SetInputData(mesh)
+        sil.SetCamera(camera)
+        sil.SetEnableFeatureAngle(False)
+        sil.Update()
+        return pv.wrap(sil.GetOutput())
